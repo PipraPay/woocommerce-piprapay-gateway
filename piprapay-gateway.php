@@ -4,7 +4,7 @@
  * Plugin URI: https://piprapay.com
  * Description: A seamless and secure payment gateway integration for WooCommerce using PipraPay.
  * Author: PipraPay
- * Version: 1.0.4
+ * Version: 1.0.5
  * Requires at least: 5.2
  * Requires PHP: 7.4
  * WC requires at least: 3.0
@@ -41,7 +41,7 @@ add_action('plugins_loaded', 'piprapay_init_gateway_class', 0);
 function piprapay_init_gateway_class()
 {
     if (!class_exists('WC_Payment_Gateway')) {
-        return; // Exit if WooCommerce isn’t active
+        return; // Exit if WooCommerce isn't active
     }
 
     class WC_PIPRAPAY_Gateway extends WC_Payment_Gateway
@@ -170,6 +170,92 @@ function piprapay_init_gateway_class()
             ];
         }
 
+        /**
+         * Verify API key from webhook request headers.
+         * Checks both old (mh-piprapay-api-key) and new (MHS-PIPRAPAY-API-KEY) formats.
+         *
+         * @param array $headers
+         * @return bool
+         */
+        private function verify_webhook_auth($headers) {
+            $received_api_key = '';
+
+            // Check all possible header variations (case-insensitive).
+            $header_keys = ['mh-piprapay-api-key', 'Mh-Piprapay-Api-Key', 'mhs-piprapay-api-key', 'MHS-PIPRAPAY-API-KEY'];
+            foreach ($header_keys as $key) {
+                if (isset($headers[$key])) {
+                    $received_api_key = $headers[$key];
+                    break;
+                }
+            }
+
+            // Fall back to $_SERVER for CGI/FastCGI setups.
+            if (empty($received_api_key)) {
+                $server_keys = ['HTTP_MH_PIPRAPAY_API_KEY', 'HTTP_MHS_PIPRAPAY_API_KEY'];
+                foreach ($server_keys as $key) {
+                    if (isset($_SERVER[$key])) {
+                        $received_api_key = $_SERVER[$key];
+                        break;
+                    }
+                }
+            }
+
+            return hash_equals($this->apikey, (string) $received_api_key);
+        }
+
+        /**
+         * Check if an order has already been paid (idempotency guard).
+         *
+         * @param WC_Order $order
+         * @return bool
+         */
+        private function is_order_already_paid($order) {
+            $status = $order->get_status();
+            return in_array($status, ['processing', 'completed'], true);
+        }
+
+        /**
+         * Verify that the payment amount matches the order total.
+         *
+         * @param WC_Order $order
+         * @param array $verification
+         * @return bool
+         */
+        private function verify_payment_amount($order, $verification) {
+            $order_total    = (float) $order->get_total();
+            $verified_total = 0;
+
+            if (isset($verification['total'])) {
+                $verified_total = (float) $verification['total'];
+            } elseif (isset($verification['amount'])) {
+                $verified_total = (float) $verification['amount'];
+            }
+
+            if ($verified_total <= 0) {
+                return false;
+            }
+
+            return abs($order_total - $verified_total) <= 0.01;
+        }
+
+        /**
+         * Verify that the payment currency matches the order currency.
+         *
+         * @param WC_Order $order
+         * @param array $verification
+         * @return bool
+         */
+        private function verify_payment_currency($order, $verification) {
+            $order_currency    = $order->get_currency();
+            $verified_currency = isset($verification['currency']) ? $verification['currency'] : '';
+
+            if (empty($verified_currency)) {
+                return false;
+            }
+
+            return strtoupper($order_currency) === strtoupper($verified_currency);
+        }
+
         public function process_payment($order_id)
         {
             $order = wc_get_order($order_id);
@@ -279,18 +365,14 @@ function piprapay_init_gateway_class()
             $payload = json_decode($raw, true);
             $headers = getallheaders();
 
+            // Security: enforce API key auth for ALL webhook requests.
+            if (!$this->verify_webhook_auth($headers)) {
+                status_header(401);
+                wp_send_json_error(['message' => 'Unauthorized request.']);
+                exit;
+            }
+
             if($this->piprapay_version == 'old'){
-                $received_api_key = '';
-                if (isset($headers['mh-piprapay-api-key'])) $received_api_key = $headers['mh-piprapay-api-key'];
-                elseif (isset($headers['Mh-Piprapay-Api-Key'])) $received_api_key = $headers['Mh-Piprapay-Api-Key'];
-                elseif (isset($_SERVER['HTTP_MH_PIPRAPAY_API_KEY'])) $received_api_key = $_SERVER['HTTP_MH_PIPRAPAY_API_KEY'];
-
-                if (!hash_equals($this->apikey, $received_api_key)) {
-                    status_header(401);
-                    wp_send_json_error(['message' => 'Unauthorized request.']);
-                    exit;
-                }
-
                 if (empty($payload['metadata']['invoiceid']) || empty($payload['pp_id'])) {
                     status_header(400);
                     wp_send_json_error(['message' => 'Missing required data.']);
@@ -307,9 +389,32 @@ function piprapay_init_gateway_class()
                     exit;
                 }
 
+                // Security: idempotency check to prevent duplicate/replayed payments.
+                if ($this->is_order_already_paid($order)) {
+                    status_header(200);
+                    wp_send_json_success(['message' => 'Order already processed.']);
+                    exit;
+                }
+
                 $verification = $this->verify_payment($payload['pp_id']);
 
                 if ($verification['status'] === 'completed') {
+                    // Security: verify amount matches order total.
+                    if (!$this->verify_payment_amount($order, $verification)) {
+                        $order->update_status('failed', __('Payment amount verification failed.', 'piprapay-gateway'));
+                        status_header(400);
+                        wp_send_json_error(['message' => 'Amount mismatch.']);
+                        exit;
+                    }
+
+                    // Security: verify currency matches order currency.
+                    if (!$this->verify_payment_currency($order, $verification)) {
+                        $order->update_status('failed', __('Payment currency verification failed.', 'piprapay-gateway'));
+                        status_header(400);
+                        wp_send_json_error(['message' => 'Currency mismatch.']);
+                        exit;
+                    }
+
                     // Save Payment ID (pp_id)
                     $order->update_meta_data('_piprapay_payment_id', $pp_id);
 
@@ -349,16 +454,16 @@ function piprapay_init_gateway_class()
                 status_header(200);
                 wp_send_json_success(['message' => 'Success']);
             }else{
-                if (empty($payload['metadata']['invoiceid']) || empty($payload['pp_id'])) {
-                   $pp_id    = isset($_GET['transaction_ref']) ? sanitize_text_field($_GET['transaction_ref']) : '';
-
-                   $verification = $this->verify_payment($pp_id);
-                }else{
-                    $pp_id    = isset($payload['pp_id']) ? sanitize_text_field($payload['pp_id']) : '';
-
-                    $verification = $this->verify_payment($payload['pp_id']);
+                // Security: removed unauthenticated $_GET['transaction_ref'] fallback.
+                if (empty($payload['pp_id'])) {
+                    status_header(400);
+                    wp_send_json_error(['message' => 'Missing required pp_id.']);
+                    exit;
                 }
-              
+
+                $pp_id        = isset($payload['pp_id']) ? sanitize_text_field($payload['pp_id']) : '';
+                $verification = $this->verify_payment($payload['pp_id']);
+
                 $order_id = isset($verification['metadata']['invoiceid']) ? absint($verification['metadata']['invoiceid']) : 0;
 
                 $order    = wc_get_order($order_id);
@@ -369,7 +474,35 @@ function piprapay_init_gateway_class()
                     exit;
                 }
 
+                // Security: idempotency check to prevent duplicate/replayed payments.
+                if ($this->is_order_already_paid($order)) {
+                    if (isset($payload['return_type']) && $payload['return_type'] === 'POST') {
+                        status_header(200);
+                        wp_safe_redirect($order->get_checkout_order_received_url());
+                        exit;
+                    }
+                    status_header(200);
+                    wp_send_json_success(['message' => 'Order already processed.']);
+                    exit;
+                }
+
                 if ($verification['status'] === 'completed') {
+                    // Security: verify amount matches order total.
+                    if (!$this->verify_payment_amount($order, $verification)) {
+                        $order->update_status('failed', __('Payment amount verification failed.', 'piprapay-gateway'));
+                        status_header(400);
+                        wp_send_json_error(['message' => 'Amount mismatch.']);
+                        exit;
+                    }
+
+                    // Security: verify currency matches order currency.
+                    if (!$this->verify_payment_currency($order, $verification)) {
+                        $order->update_status('failed', __('Payment currency verification failed.', 'piprapay-gateway'));
+                        status_header(400);
+                        wp_send_json_error(['message' => 'Currency mismatch.']);
+                        exit;
+                    }
+
                     $order->update_meta_data('_piprapay_payment_id', $pp_id);
 
                     $transaction_id = isset($verification['transaction_id']) ? sanitize_text_field($verification['transaction_id']) : '';
